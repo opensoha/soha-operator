@@ -4246,6 +4246,16 @@ spec:
             - sourceRef
             - targetContainer
             type: object
+            x-kubernetes-validations:
+            - message: cronJobSpec.schedule must not be empty
+              rule: self.cronJobSpec.schedule.trim() != ""
+            - message: targetContainer must match a container name in cronJobSpec.jobTemplate.spec.template.spec.containers
+              rule: self.cronJobSpec.jobTemplate.spec.template.spec.containers.exists(c,
+                c.name == self.targetContainer)
+            - message: cronJobSpec job pod restartPolicy must be OnFailure or Never
+              rule: '!has(self.cronJobSpec.jobTemplate.spec.template.spec.restartPolicy)
+                || self.cronJobSpec.jobTemplate.spec.template.spec.restartPolicy in
+                [''OnFailure'', ''Never'']'
           status:
             properties:
               conditions:

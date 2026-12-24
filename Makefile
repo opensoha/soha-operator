@@ -42,4 +42,4 @@ docker-build:
 verify-image:
 	opensoha-verify image -- -f deploy/Dockerfile .
 
-verify: generate manifests test vet build
+verify: generate manifests test-race vet build

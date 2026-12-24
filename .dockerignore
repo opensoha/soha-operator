@@ -1,0 +1,9 @@
+.git
+.github
+.agents
+graphify-out
+.DS_Store
+**/.DS_Store
+bin
+config
+*.md

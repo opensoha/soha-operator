@@ -25,7 +25,7 @@ description: Change or review the standalone Soha Kubernetes operator, its CRDs,
 
 Use focused controller tests for local behavior changes. The full gate below applies to API,
 RBAC, architecture, concurrency, dependencies, packaging, and releases. Collaboration skill
-edits need metadata/link validation, not generation or Docker builds. Use Go 1.27.4:
+edits need metadata/link validation, not generation or Docker builds. Use Go 1.27.5:
 
 ```sh
 GOWORK=off go mod tidy
@@ -39,6 +39,7 @@ GOWORK=off go vet ./...
 GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
 GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/soha-operator ./cmd/operator
 kubectl kustomize config/default | go run github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0 -kubernetes-version 1.35.1 -strict -skip CustomResourceDefinition -summary -
+python3 -B -m unittest discover -s config -p 'test_*.py'
 docker build -f deploy/Dockerfile -t ghcr.io/opensoha/soha-operator:test .
 git diff --check
 ```

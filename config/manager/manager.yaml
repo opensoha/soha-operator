@@ -58,4 +58,4 @@ spec:
             capabilities:
               drop: [ALL]
             readOnlyRootFilesystem: true
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 30
