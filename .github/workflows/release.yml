@@ -26,8 +26,9 @@ jobs:
             exit 1
           fi
           version="${GITHUB_REF_NAME#v}"
-          grep -F "image: ghcr.io/opensoha/soha-operator:${version}" config/manager/manager.yaml
-          grep -F "../release/v${version}" config/default/kustomization.yaml
+          grep -Fx "          image: ghcr.io/opensoha/soha-operator:${version}" config/manager/manager.yaml
+          grep -Fx "  - ../release/v${version}" config/default/kustomization.yaml
+          cmp -s "config/release/${GITHUB_REF_NAME}/workloads.soha.io_workloadcronjobs.yaml" "config/crd/bases/workloads.soha.io_workloadcronjobs.yaml"
       - name: Check module state
         run: |
           GOWORK=off go mod tidy
@@ -46,9 +47,10 @@ jobs:
         run: GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
       - name: Golangci-lint
         uses: golangci/golangci-lint-action@v9
+        env:
+          GOWORK: 'off'
         with:
           version: v2.14.0
-          only-new-issues: true
           args: --timeout=5m
       - name: Build
         run: GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/soha-operator ./cmd/operator

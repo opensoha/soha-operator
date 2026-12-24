@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	workloadsv1alpha1 "github.com/opensoha/soha-operator/api/v1alpha1"
@@ -13,11 +14,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
 func TestReconcileSupportsAllSourceKinds(t *testing.T) {
@@ -518,5 +521,333 @@ func assertRuntimeEnvironmentCleared(t *testing.T, client client.Client) {
 	volumes := target.Spec.JobTemplate.Spec.Template.Spec.Volumes
 	if len(volumes) != 1 || volumes[0].Name != "job-only" {
 		t.Fatalf("target volumes = %#v", volumes)
+	}
+}
+
+type faultInjectingClient struct {
+	client.Client
+	getErr    func(key client.ObjectKey, obj client.Object) error
+	updateErr func(obj client.Object, opts ...client.UpdateOption) error
+}
+
+func (f *faultInjectingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if f.getErr != nil {
+		if err := f.getErr(key, obj); err != nil {
+			return err
+		}
+	}
+	return f.Client.Get(ctx, key, obj, opts...)
+}
+
+func (f *faultInjectingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if f.updateErr != nil {
+		if err := f.updateErr(obj, opts...); err != nil {
+			return err
+		}
+	}
+	return f.Client.Update(ctx, obj, opts...)
+}
+
+func TestReconcilePermanentCronJobValidationSuspendsWithoutRetry(t *testing.T) {
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	reconciler := newTestReconciler(t, resource, testDeployment("source:v1"))
+	reconcileOnce(t, reconciler)
+
+	var source appsv1.Deployment
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "api"}, &source)
+	source.Spec.Template.Spec.Containers[0].Image = "source:v2"
+	if err := reconciler.Update(context.Background(), &source); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciler.Client = &faultInjectingClient{
+		Client: reconciler.Client,
+		updateErr: func(obj client.Object, opts ...client.UpdateOption) error {
+			cj, ok := obj.(*batchv1.CronJob)
+			if !ok {
+				return nil
+			}
+			// Allow suspend update; fail dry-run validation as permanent 422 Invalid.
+			if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
+				return nil
+			}
+			return apierrors.NewInvalid(schema.GroupKind{Group: "batch", Kind: "CronJob"}, cj.Name, nil)
+		},
+	}
+
+	_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(resource)})
+	if err != nil {
+		t.Fatalf("expected permanent 422 Invalid to stop retrying, got %v", err)
+	}
+	var target batchv1.CronJob
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "nightly"}, &target)
+	if target.Spec.Suspend == nil || !*target.Spec.Suspend {
+		t.Fatal("expected existing CronJob to be suspended on permanent InvalidSpec")
+	}
+	var current workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(resource), &current)
+	ready := meta.FindStatusCondition(current.Status.Conditions, conditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "InvalidSpec" {
+		t.Fatalf("Ready condition = %#v", ready)
+	}
+}
+
+func TestReconcileTransientErrorsPreserveHealthyCronJobAndStatus(t *testing.T) {
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	reconciler := newTestReconciler(t, resource, testDeployment("source:v1"))
+	reconcileOnce(t, reconciler)
+
+	// 1. Transient 503 on observeSource must NOT suspend the healthy CronJob.
+	srcErrReconciler := &WorkloadCronJobReconciler{
+		Scheme: reconciler.Scheme,
+		Client: &faultInjectingClient{
+			Client: reconciler.Client,
+			getErr: func(_ client.ObjectKey, obj client.Object) error {
+				if _, ok := obj.(*appsv1.Deployment); ok {
+					return apierrors.NewServiceUnavailable("apiserver restarting")
+				}
+				return nil
+			},
+		},
+	}
+	if _, err := srcErrReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(resource)}); !apierrors.IsServiceUnavailable(err) {
+		t.Fatalf("expected 503 error to retry, got %v", err)
+	}
+	var target batchv1.CronJob
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "nightly"}, &target)
+	if target.Spec.Suspend != nil && *target.Spec.Suspend {
+		t.Fatal("transient source read error must not suspend healthy CronJob")
+	}
+
+	// 2. Transient 409 Conflict on ensureCronJob must NOT clobber Ready or CronJobRef.
+	var source appsv1.Deployment
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "api"}, &source)
+	source.Spec.Template.Spec.Containers[0].Image = "source:v2"
+	if err := reconciler.Update(context.Background(), &source); err != nil {
+		t.Fatal(err)
+	}
+	conflictReconciler := &WorkloadCronJobReconciler{
+		Scheme: reconciler.Scheme,
+		Client: &faultInjectingClient{
+			Client: reconciler.Client,
+			updateErr: func(obj client.Object, _ ...client.UpdateOption) error {
+				if cj, ok := obj.(*batchv1.CronJob); ok {
+					return apierrors.NewConflict(schema.GroupResource{Group: "batch", Resource: "cronjobs"}, cj.Name, nil)
+				}
+				return nil
+			},
+		},
+	}
+	if _, err := conflictReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(resource)}); !apierrors.IsConflict(err) {
+		t.Fatalf("expected 409 Conflict error to retry, got %v", err)
+	}
+	var current workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(resource), &current)
+	ready := meta.FindStatusCondition(current.Status.Conditions, conditionReady)
+	if ready == nil || ready.Status != metav1.ConditionTrue || current.Status.CronJobRef == nil {
+		t.Fatalf("transient 409 clobbered status: %#v", current.Status)
+	}
+}
+
+func TestForegroundDeletionWithDeletingTargetReturnsCleanly(t *testing.T) {
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	resource.Finalizers = []string{"foregroundDeletion"}
+	reconciler := newTestReconciler(t, resource, testDeployment("source:v1"))
+	reconcileOnce(t, reconciler)
+
+	var target batchv1.CronJob
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "nightly"}, &target)
+	target.Finalizers = []string{"foregroundDeletion"}
+	if err := reconciler.Update(context.Background(), &target); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconciler.Delete(context.Background(), &target); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(resource), resource)
+	if err := reconciler.Delete(context.Background(), resource); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(resource)}); err != nil {
+		t.Fatalf("expected foreground deletion with deleting target to return nil, got %v", err)
+	}
+}
+
+func TestReferencedVolumesMissingOrderIsDeterministic(t *testing.T) {
+	container := corev1.Container{
+		Name: "app",
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "data", MountPath: "/data"},
+			{Name: "wal", MountPath: "/wal"},
+			{Name: "cache", MountPath: "/cache"},
+		},
+	}
+	var first string
+	for range 20 {
+		_, err := referencedVolumes(nil, container)
+		if err == nil {
+			t.Fatal("expected missing volume error")
+		}
+		if first == "" {
+			first = err.Error()
+		} else if err.Error() != first {
+			t.Fatalf("non-deterministic missing volume error: %q vs %q", first, err.Error())
+		}
+	}
+	if !strings.Contains(first, `"data"`) {
+		t.Fatalf("expected first declared mount 'data', got %q", first)
+	}
+}
+
+func TestMergeRuntimeVolumesDefaultModeAndVolumeDevices(t *testing.T) {
+	// 1. API-defaulted defaultMode: 420 matches CRD nil defaultMode.
+	mode := int32(420)
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	podSpec := &resource.Spec.CronJobSpec.JobTemplate.Spec.Template.Spec
+	podSpec.Containers = append(podSpec.Containers, corev1.Container{
+		Name: "sidecar", Image: "sidecar:v1", VolumeMounts: []corev1.VolumeMount{{Name: "shared", MountPath: "/shared"}},
+	})
+	podSpec.Volumes = []corev1.Volume{{Name: "shared", VolumeSource: configMapVolumeSource("cfg")}}
+	source := testDeployment("source:v1")
+	source.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "shared", MountPath: "/cfg"}}
+	source.Spec.Template.Spec.Volumes = []corev1.Volume{{
+		Name: "shared",
+		VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+				DefaultMode:          &mode,
+			},
+		},
+	}}
+	reconciler := newTestReconciler(t, resource, source)
+	reconcileOnce(t, reconciler)
+	var current workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(resource), &current)
+	if ready := meta.FindStatusCondition(current.Status.Conditions, conditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("expected shared volume with defaultMode=420 to succeed, got %#v", ready)
+	}
+
+	// 2. Sidecar VolumeDevices conflict must be rejected.
+	conflictWCJ := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	cPod := &conflictWCJ.Spec.CronJobSpec.JobTemplate.Spec.Template.Spec
+	cPod.Containers = append(cPod.Containers, corev1.Container{
+		Name: "sidecar", Image: "sidecar:v1", VolumeDevices: []corev1.VolumeDevice{{Name: "raw", DevicePath: "/dev/xvda"}},
+	})
+	cPod.Volumes = []corev1.Volume{{
+		Name:         "raw",
+		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "raw-pvc"}},
+	}}
+	conflictSrc := testDeployment("source:v1")
+	conflictSrc.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "raw", MountPath: "/raw"}}
+	conflictSrc.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "raw", VolumeSource: configMapVolumeSource("raw-cm")}}
+	conflictReconciler := newTestReconciler(t, conflictWCJ, conflictSrc)
+	reconcileOnce(t, conflictReconciler)
+	mustGet(t, conflictReconciler.Client, client.ObjectKeyFromObject(conflictWCJ), &current)
+	if ready := meta.FindStatusCondition(current.Status.Conditions, conditionReady); ready == nil || ready.Reason != "InvalidSpec" {
+		t.Fatalf("expected VolumeDevices conflict to fail InvalidSpec, got %#v", ready)
+	}
+}
+
+func TestDesiredCronJobStripsManagedGitOpsMetadata(t *testing.T) {
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	resource.Labels = map[string]string{
+		"team":                         "platform",
+		"argocd.argoproj.io/instance":  "apps",
+		"meta.helm.sh/release-name":    "soha",
+		"kustomize.toolkit.fluxcd.io/": "prod",
+	}
+	resource.Annotations = map[string]string{
+		"example.com/note":                                 "keep",
+		"argocd.argoproj.io/tracking-id":                   "apps:workloads.soha.io/WorkloadCronJob:default/nightly",
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
+		"meta.helm.sh/release-namespace":                   "default",
+		"helm.toolkit.fluxcd.io/name":                      "soha",
+	}
+	reconciler := newTestReconciler(t, resource, testDeployment("source:v1"))
+	reconcileOnce(t, reconciler)
+
+	var target batchv1.CronJob
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "nightly"}, &target)
+	if target.Labels["team"] != "platform" || target.Annotations["example.com/note"] != "keep" {
+		t.Fatalf("user metadata lost: labels=%v annotations=%v", target.Labels, target.Annotations)
+	}
+	for _, key := range []string{"argocd.argoproj.io/instance", "meta.helm.sh/release-name", "kustomize.toolkit.fluxcd.io/"} {
+		if _, ok := target.Labels[key]; ok {
+			t.Fatalf("managed label %q leaked onto CronJob", key)
+		}
+	}
+	for _, key := range []string{"argocd.argoproj.io/tracking-id", "kubectl.kubernetes.io/last-applied-configuration", "meta.helm.sh/release-namespace", "helm.toolkit.fluxcd.io/name"} {
+		if _, ok := target.Annotations[key]; ok {
+			t.Fatalf("managed annotation %q leaked onto CronJob", key)
+		}
+	}
+}
+
+func TestReconcileRecoversAfterSourceRecreated(t *testing.T) {
+	resource := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	source := testDeployment("source:v1")
+	reconciler := newTestReconciler(t, resource, source)
+	reconcileOnce(t, reconciler)
+	if err := reconciler.Delete(context.Background(), source); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, reconciler)
+
+	recreated := testDeployment("source:v2")
+	recreated.UID = types.UID("recreated-source-uid")
+	if err := reconciler.Create(context.Background(), recreated); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, reconciler)
+
+	var target batchv1.CronJob
+	mustGet(t, reconciler.Client, types.NamespacedName{Namespace: "default", Name: "nightly"}, &target)
+	if target.Spec.Suspend != nil && *target.Spec.Suspend {
+		t.Fatal("expected CronJob to be unsuspended after source recreation")
+	}
+	if got := target.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image; got != "source:v2" {
+		t.Fatalf("target image = %q, want source:v2", got)
+	}
+	var current workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(resource), &current)
+	if current.Status.SourceUID != "recreated-source-uid" {
+		t.Fatalf("SourceUID = %q, want recreated-source-uid", current.Status.SourceUID)
+	}
+}
+
+func TestWatchPredicateAndTargetFilterAndMessageTruncation(t *testing.T) {
+	pred := workloadCronJobWatchPredicate()
+	oldObj := testWorkloadCronJob(workloadsv1alpha1.WorkloadKindDeployment)
+	statusOnly := oldObj.DeepCopy()
+	statusOnly.ResourceVersion = "2"
+	statusOnly.Status.SourceImage = "changed-status-only"
+	if pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: statusOnly}) {
+		t.Fatal("predicate must ignore pure status/resourceVersion updates")
+	}
+	genChanged := oldObj.DeepCopy()
+	genChanged.Generation = 2
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: genChanged}) {
+		t.Fatal("predicate must pass generation changes")
+	}
+
+	reconciler := newTestReconciler(t, oldObj)
+	unrelatedCJ := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "unrelated"}}
+	if reqs := reconciler.requestsForTarget(context.Background(), unrelatedCJ); reqs != nil {
+		t.Fatalf("expected unrelated CronJob to be ignored, got %#v", reqs)
+	}
+
+	// Status idempotency + >32 KiB message truncation.
+	reconciler.Client = newTestReconciler(t, oldObj, testDeployment("source:v1")).Client
+	reconcileOnce(t, reconciler)
+	var first workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(oldObj), &first)
+	reconcileOnce(t, reconciler)
+	var second workloadsv1alpha1.WorkloadCronJob
+	mustGet(t, reconciler.Client, client.ObjectKeyFromObject(oldObj), &second)
+	if !equality.Semantic.DeepEqual(first.Status.LastSyncTime, second.Status.LastSyncTime) {
+		t.Fatal("LastSyncTime changed on no-op reconcile")
+	}
+	if got := truncateConditionMessage(strings.Repeat("x", maxConditionMessageBytes+500)); len(got) != maxConditionMessageBytes {
+		t.Fatalf("truncated message len = %d, want %d", len(got), maxConditionMessageBytes)
 	}
 }

@@ -30,6 +30,9 @@ type WorkloadReference struct {
 }
 
 // WorkloadCronJobSpec defines the desired CronJob and source container runtime fields it follows.
+// +kubebuilder:validation:XValidation:rule="self.cronJobSpec.schedule.trim() != ”",message="cronJobSpec.schedule must not be empty"
+// +kubebuilder:validation:XValidation:rule="self.cronJobSpec.jobTemplate.spec.template.spec.containers.exists(c, c.name == self.targetContainer)",message="targetContainer must match a container name in cronJobSpec.jobTemplate.spec.template.spec.containers"
+// +kubebuilder:validation:XValidation:rule="!has(self.cronJobSpec.jobTemplate.spec.template.spec.restartPolicy) || self.cronJobSpec.jobTemplate.spec.template.spec.restartPolicy in ['OnFailure', 'Never']",message="cronJobSpec job pod restartPolicy must be OnFailure or Never"
 type WorkloadCronJobSpec struct {
 	SourceRef WorkloadReference `json:"sourceRef"`
 
