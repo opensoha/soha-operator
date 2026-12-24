@@ -4248,7 +4248,7 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: cronJobSpec.schedule must not be empty
-              rule: self.cronJobSpec.schedule.trim() != ''
+              rule: self.cronJobSpec.schedule.trim() != ""
             - message: targetContainer must match a container name in cronJobSpec.jobTemplate.spec.template.spec.containers
               rule: self.cronJobSpec.jobTemplate.spec.template.spec.containers.exists(c,
                 c.name == self.targetContainer)
